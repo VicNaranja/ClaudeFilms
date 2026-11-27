@@ -35,6 +35,7 @@ struct Movie: Codable, Identifiable, Hashable {
     var lookupNote: String? = nil     // por qué no se identificó automáticamente
     var customTitle: String? = nil    // título puesto a mano; manda sobre todo lo demás
     var coverChoice: String? = nil    // "mine" / "tmdb" elegido para esta peli; manda sobre Ajustes
+    var resumeSeconds: Double? = nil  // por dónde ibas (segundos) en el reproductor integrado
 
     /// Estado de identificación: decide la marca que se ve y si «Actualizar» la vuelve a buscar.
     enum LookupStatus { case identified, manual, pending, notSearched }
@@ -169,7 +170,7 @@ struct GenreEntry: Identifiable {
 }
 
 enum Screen {
-    case welcome, genres, carousel, detail
+    case welcome, genres, carousel, detail, player
 }
 
 struct AppAlert: Identifiable {

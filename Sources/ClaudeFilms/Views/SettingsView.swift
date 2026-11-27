@@ -103,6 +103,12 @@ struct SettingsView: View {
             }
 
             section("Reproducción", icon: "play.rectangle.fill") {
+                Picker("Reproductor", selection: $model.useEmbeddedPlayer) {
+                    Text("Integrado en ClaudeFilms").tag(true)
+                    Text("VLC (app aparte)").tag(false)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 380)
                 HStack(spacing: 24) {
                     Picker("Audio preferido", selection: $model.audioPref) {
                         ForEach(AudioPref.allCases) { Text($0.label).tag($0) }

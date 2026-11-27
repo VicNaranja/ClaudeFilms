@@ -35,7 +35,7 @@ struct GenresView: View {
                     if model.allMovies.isEmpty {
                         emptyState
                     } else if !query.isEmpty {
-                        SearchResultsGrid(results: results, query: query, hPad: hPad)
+                        SearchResultsGrid(results: results, query: query, hPad: hPad, width: geo.size.width)
                     } else {
                         ScrollViewReader { proxy in
                             ScrollView(showsIndicators: false) {
@@ -66,11 +66,17 @@ struct GenresView: View {
                             KeyHint(keys: ["←", "→", "↑", "↓"], text: "Moverse")
                             KeyHint(keys: ["Enter"], text: "Abrir género")
                         } else {
-                            KeyHint(keys: ["Enter"], text: "Ver resultados en el carrusel")
+                            KeyHint(keys: ["←", "→", "↑", "↓"], text: "Moverse")
+                            KeyHint(keys: ["Enter"], text: "Abrir peli")
+                            KeyHint(keys: ["Tab"], text: "Buscador")
                             KeyHint(keys: ["Esc"], text: "Borrar búsqueda")
                         }
-                        KeyHint(keys: ["⌘", "F"], text: "Buscar")
-                        KeyHint(keys: ["⌃", "⌘", "F"], text: "Pantalla completa")
+                        KeyHint(keys: ["cmd", "F"], text: "Buscar")
+                        if model.isFullScreen && query.isEmpty {
+                            KeyHint(keys: ["Esc"], text: "Salir de pantalla completa")
+                        } else {
+                            KeyHint(keys: ["ctrl", "cmd", "F"], text: "Pantalla completa")
+                        }
                     }
                     .padding(.bottom, 18)
                 }
@@ -99,7 +105,7 @@ struct GenresView: View {
             GlassButton(icon: model.isFullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") {
                 model.toggleFullScreen()
             }
-            .help(model.isFullScreen ? "Salir de pantalla completa (⌃⌘F o doble clic arriba)" : "Pantalla completa (⌃⌘F o doble clic en la barra de título)")
+            .help(model.isFullScreen ? "Salir de pantalla completa (ctrl + cmd + F, o doble clic arriba)" : "Pantalla completa (ctrl + cmd + F, o doble clic en la barra de título)")
             GlassButton(icon: "gearshape.fill") { model.showSettings = true }
         }
     }
@@ -112,7 +118,7 @@ struct GenresView: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: 14))
                 .focused($searchFocused)
-                .onSubmit { model.openSearchResults() }
+                .onSubmit { model.openSelectedSearchResult() }
                 .onExitCommand { model.searchText = ""; searchFocused = false }
             if !model.searchText.isEmpty {
                 Button { model.searchText = "" } label: {
@@ -163,11 +169,14 @@ struct SearchResultsGrid: View {
     let results: [Movie]
     let query: String
     let hPad: CGFloat
+    let width: CGFloat
 
-    /// Última peli abierta desde esta búsqueda (para volver a ella).
-    private var lastOpenedID: String? {
-        guard case .search(let q) = model.filter, q == query else { return nil }
-        return model.currentMovie?.id
+    private static let minCell: CGFloat = 150
+    private static let spacing: CGFloat = 22
+
+    /// Columnas que pondrá la rejilla (para que ↑ ↓ salten una fila entera).
+    private var columns: Int {
+        max(1, Int((width - hPad * 2 + Self.spacing) / (Self.minCell + Self.spacing)))
     }
 
     var body: some View {
@@ -186,15 +195,18 @@ struct SearchResultsGrid: View {
             }
             .frame(maxWidth: .infinity)
         } else {
+            let selected = min(model.searchSelection, results.count - 1)
             ScrollViewReader { proxy in
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 16) {
                         Text("\(results.count) \(results.count == 1 ? "película" : "películas")")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.6))
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 210), spacing: 22)], spacing: 26) {
-                            ForEach(results) { movie in
-                                SearchResultCell(movie: movie, isLast: movie.id == lastOpenedID)
+                            .id("arriba")
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: Self.minCell, maximum: 210), spacing: Self.spacing)],
+                                  spacing: 26) {
+                            ForEach(Array(results.enumerated()), id: \.element.id) { i, movie in
+                                SearchResultCell(movie: movie, isSelected: i == selected)
                                     .id(movie.id)
                                     .onTapGesture { model.openSearchResult(movie) }
                             }
@@ -203,9 +215,22 @@ struct SearchResultsGrid: View {
                     .padding(.horizontal, hPad)
                     .padding(.vertical, 26)
                 }
-                // Al volver de una ficha, la búsqueda se queda donde estaba (en la última peli abierta).
                 .onAppear {
-                    if let id = lastOpenedID { proxy.scrollTo(id, anchor: .center) }
+                    model.searchColumns = columns
+                    // Al volver de una ficha, centrada en la que abriste; si no, desde arriba.
+                    if selected > 0 { proxy.scrollTo(results[selected].id, anchor: .center) }
+                    else { proxy.scrollTo("arriba", anchor: .top) }
+                }
+                .onChange(of: columns) { _, c in model.searchColumns = c }
+                // Nueva búsqueda: resultados desde arriba.
+                .onChange(of: query) { _, _ in proxy.scrollTo("arriba", anchor: .top) }
+                // Al moverte con las flechas, la seleccionada siempre a la vista.
+                .onChange(of: model.searchSelection) { _, new in
+                    guard results.indices.contains(new) else { return }
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        if new < columns { proxy.scrollTo("arriba", anchor: .top) }
+                        else { proxy.scrollTo(results[new].id, anchor: .center) }
+                    }
                 }
             }
         }
@@ -214,19 +239,20 @@ struct SearchResultsGrid: View {
 
 struct SearchResultCell: View {
     let movie: Movie
-    var isLast = false
+    var isSelected = false
     @State private var hover = false
 
     var body: some View {
-        let highlight = hover || isLast
+        let highlight = hover || isSelected
         VStack(alignment: .leading, spacing: 8) {
             Color.clear
                 .aspectRatio(2.0 / 3.0, contentMode: .fit)
                 .overlay { PosterImage(movie: movie, cornerRadius: 10) }
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(highlight ? Theme.accent : .white.opacity(0.1), lineWidth: highlight ? 2 : 1))
-                .shadow(color: hover ? Theme.accent.opacity(0.35) : .black.opacity(0.5), radius: hover ? 16 : 8, y: 5)
-                .scaleEffect(hover ? 1.03 : 1)
+                // Sombra solo en la carátula señalada o la última abierta (150 sombras a la vez pesan en 4K).
+                .shadow(color: highlight ? Theme.accent.opacity(0.35) : .clear, radius: highlight ? 16 : 0, y: highlight ? 5 : 0)
+                .scaleEffect(highlight ? 1.04 : 1)
             Text(movie.displayTitle)
                 .font(.system(size: 13, weight: .semibold))
                 .lineLimit(2)

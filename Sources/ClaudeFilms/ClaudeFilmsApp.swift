@@ -22,6 +22,44 @@ enum Launcher {
             }
             return
         }
+        // ClaudeFilms --samples : carátulas que saldrían en los géneros (simula dos arranques)
+        if args.count >= 2, args[1] == "--samples" {
+            MainActor.assumeIsolated {
+                let original = UserDefaults.standard.string(forKey: "genreSource")
+                for source in [GenreSource.folders, .tmdb] {
+                    for n in 1...2 {
+                        let model = AppModel()
+                        model.genreSource = source
+                        let entries = model.genreEntries
+                        let ids = entries.flatMap { $0.samples.map(\.id) }
+                        print("— \(source.label), arranque \(n): \(entries.count) tarjetas, \(ids.count) carátulas, repetidas: \(ids.count - Set(ids).count)")
+                        for e in entries.prefix(2) {
+                            print("   \(e.name): " + e.samples.map(\.displayTitle).joined(separator: " · "))
+                        }
+                    }
+                }
+                UserDefaults.standard.set(original, forKey: "genreSource")   // deja el ajuste como estaba
+            }
+            return
+        }
+        // ClaudeFilms --bench : mide lo que cuesta calcular listas y búsquedas (10 veces cada una)
+        if args.count >= 2, args[1] == "--bench" {
+            MainActor.assumeIsolated {
+                let model = AppModel()
+                func time(_ name: String, _ block: () -> Void) {
+                    let start = Date()
+                    for _ in 0..<10 { block() }
+                    print(String(format: "%-28@ %7.1f ms por vez", name as NSString, Date().timeIntervalSince(start) * 100))
+                }
+                time("Lista «Todas»") { _ = model.movies(for: .all) }
+                time("Búsqueda «a» (muchas)") { _ = model.searchResults("a") }
+                time("Búsqueda «bruce willis»") { _ = model.searchResults("bruce willis") }
+                time("Tarjetas de género") { _ = model.genreEntries }
+                model.filter = .search("a"); model.carouselIndex = 50
+                time("Peli actual (desde búsqueda)") { _ = model.currentMovie }
+            }
+            return
+        }
         // ClaudeFilms --search "título" [año] : busca en TMDB y lista los resultados
         if args.count >= 3, args[1] == "--search" {
             guard let key = KeyStore.load() else { print("No hay clave de TMDB"); return }

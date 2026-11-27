@@ -51,7 +51,7 @@ struct DetailView: View {
                             KeyHint(keys: ["S"], text: "Subtítulos")
                             KeyHint(keys: ["C"], text: "Carátula")
                             KeyHint(keys: ["←", "→"], text: "Anterior / siguiente")
-                            KeyHint(keys: ["Esc", "⌫"], text: model.detailOrigin == .genres ? "Volver a la búsqueda" : "Volver al carrusel")
+                            KeyHint(keys: ["Esc", "borrar"], text: model.detailOrigin == .genres ? "Volver a la búsqueda" : "Volver al carrusel")
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.bottom, 18)
@@ -60,6 +60,7 @@ struct DetailView: View {
                 .animation(.easeInOut(duration: 0.3), value: movie.id)
             }
             .task(id: movie.id) { await model.loadTracks(for: movie) }
+            .onAppear { KeyLog.write("[tiempo] ficha visible: \(movie.displayTitle)") }
         }
     }
 
@@ -257,8 +258,10 @@ struct DetailView: View {
                 .padding(.top, 4)
 
             HStack(spacing: 12) {
+                // «Seguir viendo»: si la dejaste a medias en el reproductor integrado.
+                let resume = model.useEmbeddedPlayer && !movie.isDVD ? movie.resumeSeconds : nil
                 Button { model.play(movie) } label: {
-                    Label("Reproducir", systemImage: "play.fill")
+                    Label(resume.map { "Continuar · " + resumeText($0) } ?? "Reproducir", systemImage: "play.fill")
                         .font(.system(size: 17, weight: .bold, design: .rounded))
                         .foregroundStyle(.black)
                         .padding(.horizontal, 30).padding(.vertical, 12)
@@ -266,6 +269,9 @@ struct DetailView: View {
                         .shadow(color: Theme.accent.opacity(0.55), radius: 16)
                 }
                 .buttonStyle(.plain)
+                if resume != nil {
+                    GlassButton(icon: "backward.end.fill", label: "Desde el principio") { model.play(movie, fromStart: true) }
+                }
 
                 GlassButton(icon: "wand.and.stars", label: movie.info == nil ? "Identificar" : "Corregir datos") { model.fixMovie = movie }
                 GlassButton(icon: "folder", label: "Mostrar en Finder") { reveal(movie) }
@@ -277,6 +283,12 @@ struct DetailView: View {
                 .foregroundStyle(.white.opacity(0.35))
                 .lineLimit(1).truncationMode(.middle)
         }
+    }
+
+    /// 3725 s → «desde 1 h 02 min»
+    private func resumeText(_ seconds: Double) -> String {
+        let minutes = Int(seconds) / 60
+        return minutes >= 60 ? "desde \(minutes / 60) h \(String(format: "%02d", minutes % 60)) min" : "desde \(minutes) min"
     }
 
     private func credit(_ label: String, _ value: String) -> some View {

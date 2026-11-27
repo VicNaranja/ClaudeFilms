@@ -58,7 +58,7 @@ struct CarouselView: View {
                         KeyHint(keys: ["←", "→"], text: "Pasar carátulas (o desliza con dos dedos)")
                         KeyHint(keys: ["Enter"], text: "Ver ficha")
                         KeyHint(keys: ["A–Z"], text: "Saltar a letra")
-                        KeyHint(keys: ["Esc", "⌫"], text: "Géneros")
+                        KeyHint(keys: ["Esc", "borrar"], text: "Géneros")
                     }
                     .padding(.bottom, 18)
                 }

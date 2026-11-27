@@ -17,6 +17,8 @@ struct RootView: View {
                     CarouselView().transition(.opacity.combined(with: .scale(scale: 1.03)))
                 case .detail:
                     DetailView().transition(.opacity)
+                case .player:
+                    PlayerScreen(player: model.embedded).transition(.opacity)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

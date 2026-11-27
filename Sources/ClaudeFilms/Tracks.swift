@@ -164,6 +164,8 @@ enum SubtitlePref: String, CaseIterable, Identifiable {
 }
 
 enum PlaybackSettings {
+    /// Reproductor integrado (VLCKit) o VLC como app aparte.
+    static var useEmbedded: Bool = UserDefaults.standard.object(forKey: "embeddedPlayer") as? Bool ?? true
     static var audio: AudioPref = AudioPref(rawValue: UserDefaults.standard.string(forKey: "audioPref") ?? "") ?? .spa
     static var subtitles: SubtitlePref = SubtitlePref(rawValue: UserDefaults.standard.string(forKey: "subtitlePref") ?? "") ?? .forced
 

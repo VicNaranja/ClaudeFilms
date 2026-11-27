@@ -5,3 +5,5 @@ build/
 ClaudeFilms.app/
 # Informes generados (listados de la biblioteca)
 informes/
+# VLCKit (se descarga con ./scripts/get_vlckit.sh)
+Vendor/VLCKit.framework/

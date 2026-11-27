@@ -56,20 +56,47 @@ final class WindowManager {
 
     func toggle() { isFullScreen ? exit() : enter() }
 
+    private func fullScreenFrame(_ screen: NSScreen) -> NSRect { screen.frame }
+
+    /// Ventana negra sin bordes detrás de la app en pantalla completa: por las esquinas
+    /// redondeadas de la ventana (macOS no deja quitarlas ni que la ventana sobresalga de la
+    /// pantalla) ya no asoma el escritorio, sino negro.
+    private var backdrop: NSWindow?
+
+    private func showBackdrop(on screen: NSScreen, behind w: NSWindow) {
+        let b = backdrop ?? {
+            let win = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
+            win.backgroundColor = .black
+            win.isOpaque = true
+            win.hasShadow = false
+            win.ignoresMouseEvents = true
+            win.isReleasedWhenClosed = false
+            win.collectionBehavior = [.fullScreenNone, .ignoresCycle]
+            return win
+        }()
+        backdrop = b
+        b.setFrame(screen.frame, display: false)
+        b.order(.below, relativeTo: w.windowNumber)
+    }
+
     func enter(animated: Bool = true) {
         guard !isFullScreen, let w = window, let screen = w.screen ?? NSScreen.main else { return }
         savedFrame = w.frame
         isFullScreen = true
         setTrafficLightsHidden(true)
         NSApp.presentationOptions = [.autoHideDock, .autoHideMenuBar]   // aparecen al acercar el ratón
-        w.setFrame(screen.frame, display: true, animate: animated)
         onChange?(true)
+        showBackdrop(on: screen, behind: w)
+        w.hasShadow = false          // sin sombra no se dibuja la línea gris del borde redondeado
+        w.setFrame(fullScreenFrame(screen), display: true, animate: animated)
     }
 
     func exit(animated: Bool = true) {
         guard isFullScreen, let w = window else { return }
         isFullScreen = false
         NSApp.presentationOptions = []
+        backdrop?.orderOut(nil)
+        w.hasShadow = true
         setTrafficLightsHidden(false)
         let fallback = (w.screen ?? NSScreen.main).map(defaultFrame) ?? w.frame
         w.setFrame(savedFrame ?? fallback, display: true, animate: animated)
@@ -79,7 +106,8 @@ final class WindowManager {
     /// Si cambia la resolución o el monitor, la ventana vuelve a ocupar toda la pantalla.
     func refitIfNeeded() {
         guard isFullScreen, let w = window, let screen = w.screen ?? NSScreen.main else { return }
-        if w.frame != screen.frame { w.setFrame(screen.frame, display: true) }
+        if w.frame != fullScreenFrame(screen) { w.setFrame(fullScreenFrame(screen), display: true) }
+        showBackdrop(on: screen, behind: w)
         NSApp.presentationOptions = [.autoHideDock, .autoHideMenuBar]
     }
 

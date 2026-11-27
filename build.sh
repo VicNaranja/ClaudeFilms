@@ -23,6 +23,13 @@ EOF
     FLAGS+=(-vfsoverlay "$BUILD/overlay.yaml" -Xcc -ivfsoverlay -Xcc "$BUILD/overlay.yaml")
 fi
 
+# Motor de VLC (reproductor integrado). Se descarga con ./scripts/get_vlckit.sh
+VLCKIT="Vendor/VLCKit.framework"
+if [ ! -d "$VLCKIT" ]; then
+    echo "Falta VLCKit. Ejecuta primero: ./scripts/get_vlckit.sh"; exit 1
+fi
+FLAGS+=(-F Vendor -framework VLCKit -Xlinker -rpath -Xlinker @executable_path/../Frameworks)
+
 echo "▸ Compilando…"
 SOURCES=()
 while IFS= read -r f; do SOURCES+=("$f"); done < <(find Sources -name '*.swift' | sort)
@@ -35,6 +42,8 @@ cp "$BUILD/ClaudeFilms" "$APP/Contents/MacOS/ClaudeFilms"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 if [ -f Resources/AppIcon.icns ]; then cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"; fi
 if [ -d Resources/Fondos ]; then cp -R Resources/Fondos "$APP/Contents/Resources/"; fi
+mkdir -p "$APP/Contents/Frameworks"
+ditto "$VLCKIT" "$APP/Contents/Frameworks/VLCKit.framework"
 
 codesign --force --sign - "$APP" >/dev/null 2>&1 || echo "  (aviso: no se pudo firmar la app)"
 echo "✓ Listo: $PWD/$APP"

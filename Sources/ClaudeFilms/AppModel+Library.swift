@@ -115,6 +115,7 @@ extension AppModel {
                 m.lookupNote = prev.lookupNote
                 m.customTitle = prev.customTitle
                 m.coverChoice = prev.coverChoice
+                m.resumeSeconds = prev.resumeSeconds
                 m.addedDate = prev.addedDate
             }
             return m

@@ -5,7 +5,27 @@ import AppKit
 final class AppModel: ObservableObject {
     // Biblioteca
     @Published var db: LibraryDatabase? {
-        didSet { CoverSettings.updateShared(db?.movies ?? []) }
+        didSet {
+            CoverSettings.updateShared(db?.movies ?? [])
+            invalidateCaches()
+        }
+    }
+
+    // MARK: - Cachés (listas, búsquedas y géneros ya calculados)
+    //
+    // Las pantallas piden estas listas muchas veces al dibujarse; recalcularlas cada vez (ordenar
+    // 350 pelis, buscar sin tildes en título, reparto…) hacía la app lenta. Se calculan una vez y
+    // se tiran cuando cambia la biblioteca, los títulos o los géneros.
+    private var listCache: [GenreFilter: [Movie]] = [:]
+    private var searchCache: [String: [Movie]] = [:]
+    private var searchIndex: [String: String] = [:]          // id de la peli → texto para buscar
+    private var genreEntriesCache: [GenreEntry]?
+
+    func invalidateCaches() {
+        listCache.removeAll()
+        searchCache.removeAll()
+        searchIndex.removeAll()
+        genreEntriesCache = nil
     }
     @Published var busy = false
     @Published var statusText: String?
@@ -43,13 +63,39 @@ final class AppModel: ObservableObject {
     @Published var genreSource: GenreSource = GenreSource(rawValue: UserDefaults.standard.string(forKey: "genreSource") ?? "") ?? .tmdb {
         didSet {
             UserDefaults.standard.set(genreSource.rawValue, forKey: "genreSource")
+            genreEntriesCache = nil
             genreIndex = 0
             filter = .all
         }
     }
     @Published var carouselIndex = 0
     var genreColumns = 4
-    @Published var searchText = ""
+    @Published var searchText = "" {
+        didSet { if searchText != oldValue { searchSelection = 0 } }   // nueva búsqueda: la 1ª seleccionada
+    }
+    /// Peli seleccionada en los resultados de búsqueda (para moverse con el teclado).
+    @Published var searchSelection = 0
+    /// Columnas del muro de resultados (para que ↑ ↓ salten una fila).
+    var searchColumns = 5
+
+    private var currentSearchResults: [Movie] {
+        let q = searchText.trimmingCharacters(in: .whitespaces)
+        return q.isEmpty ? [] : searchResults(q)
+    }
+
+    private func moveSearchSelection(_ delta: Int, vertical: Bool) {
+        let count = currentSearchResults.count
+        guard count > 0 else { return }
+        let step = vertical ? delta * max(searchColumns, 1) : delta
+        searchSelection = min(max(searchSelection + step, 0), count - 1)
+    }
+
+    /// Enter en la búsqueda: abre la ficha de la peli seleccionada.
+    func openSelectedSearchResult() {
+        let results = currentSearchResults
+        guard !results.isEmpty else { return }
+        openSearchResult(results[min(searchSelection, results.count - 1)])
+    }
     @Published var searchFocusRequest = 0
     /// Pantalla a la que vuelve la ficha: el carrusel, o la búsqueda si se entró desde sus resultados.
     @Published var detailOrigin: Screen = .carousel
@@ -73,6 +119,13 @@ final class AppModel: ObservableObject {
     @Published var audioPref: AudioPref = PlaybackSettings.audio {
         didSet { PlaybackSettings.audio = audioPref; UserDefaults.standard.set(audioPref.rawValue, forKey: "audioPref") }
     }
+    @Published var useEmbeddedPlayer: Bool = PlaybackSettings.useEmbedded {
+        didSet { PlaybackSettings.useEmbedded = useEmbeddedPlayer; UserDefaults.standard.set(useEmbeddedPlayer, forKey: "embeddedPlayer") }
+    }
+    /// Reproductor integrado (se crea la primera vez que se usa).
+    lazy var embedded = EmbeddedPlayer()
+    var enteredFullScreenForPlayback = false
+    var playingMovieID: String?
     @Published var subtitlePref: SubtitlePref = PlaybackSettings.subtitles {
         didSet { PlaybackSettings.subtitles = subtitlePref; UserDefaults.standard.set(subtitlePref.rawValue, forKey: "subtitlePref") }
     }
@@ -82,6 +135,7 @@ final class AppModel: ObservableObject {
         didSet {
             TitleSettings.source = titleSource
             UserDefaults.standard.set(titleSource.rawValue, forKey: "titleSource")
+            invalidateCaches()                 // cambia el orden y lo que se busca
         }
     }
 
@@ -112,6 +166,10 @@ final class AppModel: ObservableObject {
     private var scrollMonitor: Any?
     private var mouseMonitor: Any?
     private var activationObserver: Any?
+    private var quitObserver: Any?
+    private var samplesTimer: Timer?
+    /// Semilla del sorteo de carátulas de los géneros (nueva en cada arranque y cada 5 min).
+    @Published private(set) var samplesSeed = UInt64.random(in: 0...UInt64.max)
     private var playbackPending = false
     private var scrollAccumulator: CGFloat = 0
     private var lastScrollStep = Date.distantPast
@@ -122,6 +180,13 @@ final class AppModel: ObservableObject {
         screen = db == nil ? .welcome : .genres
         installKeyMonitor()
         watchAppActivation()
+        startSamplesRotation()
+        // Al cerrar la app con una peli en marcha, se guarda por dónde iba.
+        quitObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.saveResumeOnQuit() }
+        }
     }
 
     // MARK: - Persistencia (XML)
@@ -145,15 +210,21 @@ final class AppModel: ObservableObject {
     var allMovies: [Movie] { db?.movies ?? [] }
 
     func movies(for filter: GenreFilter) -> [Movie] {
+        if let cached = listCache[filter] { return cached }
         let list: [Movie]
         switch filter {
         case .all: list = allMovies
         case .unidentified: list = allMovies.filter { $0.info == nil }
         case .genre(let g): list = allMovies.filter { $0.info?.genres.contains(g) == true }
         case .folder(let f): list = allMovies.filter { folderName($0) == f }
-        case .search(let q): list = searchResults(q)
+        case .search(let q): list = searchResults(q)          // ya viene ordenada
         }
-        return list.sorted { $0.displayTitle.localizedStandardCompare($1.displayTitle) == .orderedAscending }
+        let sorted: [Movie]
+        if case .search = filter { sorted = list } else {
+            sorted = list.sorted { $0.displayTitle.localizedStandardCompare($1.displayTitle) == .orderedAscending }
+        }
+        listCache[filter] = sorted
+        return sorted
     }
 
     var carouselMovies: [Movie] { movies(for: filter) }
@@ -171,7 +242,21 @@ final class AppModel: ObservableObject {
     }
 
     var genreEntries: [GenreEntry] {
+        if let cached = genreEntriesCache { return cached }
+        let entries = computeGenreEntries()
+        genreEntriesCache = entries
+        return entries
+    }
+
+    private func computeGenreEntries() -> [GenreEntry] {
         let movies = allMovies
+        // Pelis ya usadas en alguna tarjeta: no se repiten (primero «Todas», luego cada género).
+        var used = Set<String>()
+        func samples(_ list: [Movie]) -> [Movie] {
+            let picked = self.samples(list, excluding: used)
+            used.formUnion(picked.map(\.id))
+            return picked
+        }
         var entries = [GenreEntry(filter: .all, name: "Todas", count: movies.count, samples: samples(movies))]
 
         switch genreSource {
@@ -196,10 +281,33 @@ final class AppModel: ObservableObject {
         return entries
     }
 
-    private func samples(_ list: [Movie]) -> [Movie] {
-        Array(list.filter { $0.posterPath != nil }
-            .sorted { ($0.info?.rating ?? 0) > ($1.info?.rating ?? 0) }
-            .prefix(3))
+    /// 3 carátulas al azar del género. El sorteo depende de `samplesSeed`, así que no cambian
+    /// en cada redibujado: solo al abrir la app y cada 5 minutos (ver startSamplesRotation).
+    private func samples(_ list: [Movie], excluding used: Set<String> = []) -> [Movie] {
+        let seed = samplesSeed
+        func score(_ m: Movie) -> UInt64 {
+            var h: UInt64 = 0xcbf29ce484222325 ^ seed
+            for b in m.id.utf8 { h ^= UInt64(b); h = h &* 0x100000001b3 }
+            return h
+        }
+        let shuffled = list.filter { $0.posterPath != nil }.sorted { score($0) < score($1) }
+        // Primero las que no han salido en otra tarjeta; si no hay bastantes, se completa con el resto.
+        let fresh = shuffled.filter { !used.contains($0.id) }
+        let rest = shuffled.filter { used.contains($0.id) }
+        return Array((fresh + rest).prefix(3))
+    }
+
+    /// Nuevo sorteo de carátulas de los géneros cada 5 minutos, con un fundido suave.
+    private func startSamplesRotation() {
+        samplesTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                withAnimation(.easeInOut(duration: 1.0)) {
+                    self.genreEntriesCache = nil
+                    self.samplesSeed = UInt64.random(in: 0...UInt64.max)
+                }
+            }
+        }
     }
 
     func title(for filter: GenreFilter) -> String {
@@ -217,13 +325,22 @@ final class AppModel: ObservableObject {
     /// Pelis que contienen TODAS las palabras buscadas (sin tildes ni mayúsculas) en su título
     /// (el tuyo, el de TMDB o el original), carpeta, año, director o reparto.
     func searchResults(_ query: String) -> [Movie] {
-        let words = Self.fold(query).split(separator: " ").map(String.init)
+        let key = query.trimmingCharacters(in: .whitespaces)
+        if let cached = searchCache[key] { return cached }
+        let words = Self.fold(key).split(separator: " ").map(String.init)
         guard !words.isEmpty else { return [] }
+        // Texto de búsqueda de cada peli, preparado una sola vez.
+        if searchIndex.isEmpty {
+            for m in allMovies { searchIndex[m.id] = Self.fold(Self.searchableText(m)) }
+        }
         let matches = allMovies.filter { m in
-            let haystack = Self.fold(Self.searchableText(m))
+            let haystack = searchIndex[m.id] ?? ""
             return words.allSatisfy { haystack.contains($0) }
         }
-        return matches.sorted { $0.displayTitle.localizedStandardCompare($1.displayTitle) == .orderedAscending }
+        let sorted = matches.sorted { $0.displayTitle.localizedStandardCompare($1.displayTitle) == .orderedAscending }
+        if searchCache.count > 50 { searchCache.removeAll() }   // no acumular búsquedas sin fin
+        searchCache[key] = sorted
+        return sorted
     }
 
     private static func searchableText(_ m: Movie) -> String {
@@ -265,10 +382,12 @@ final class AppModel: ObservableObject {
 
     /// Clic en un resultado: abre su ficha (con «anterior / siguiente» dentro de los resultados).
     func openSearchResult(_ movie: Movie) {
+        KeyLog.write("[tiempo] abrir ficha desde búsqueda: \(movie.displayTitle)")
         releaseTextFocus()
         let q = searchText.trimmingCharacters(in: .whitespaces)
         filter = .search(q)
         carouselIndex = searchResults(q).firstIndex(where: { $0.id == movie.id }) ?? 0
+        searchSelection = carouselIndex  // al volver, la seleccionada es la que abriste
         detailOrigin = .genres          // al volver, a los resultados de la búsqueda
         withAnimation(.easeInOut(duration: 0.3)) { screen = .detail }
     }
@@ -291,6 +410,7 @@ final class AppModel: ObservableObject {
     }
 
     func openDetail(at index: Int? = nil) {
+        KeyLog.write("[tiempo] abrir ficha desde carrusel")
         if let index { carouselIndex = index }
         guard currentMovie != nil else { return }
         detailOrigin = .carousel
@@ -300,6 +420,7 @@ final class AppModel: ObservableObject {
     func goBack() {
         withAnimation(.easeInOut(duration: 0.3)) {
             switch screen {
+            case .player: break                    // se gestiona en stopEmbedded()
             case .detail: screen = detailOrigin
             case .carousel: screen = .genres
             case .genres: searchText = ""          // Esc en la pantalla principal borra la búsqueda
@@ -383,11 +504,18 @@ final class AppModel: ObservableObject {
     }
 
     private func handleKey(_ e: NSEvent) -> Bool {
+        // ⌘⇧F: atajo alternativo de pantalla completa (además de ⌃⌘F).
+        if e.modifierFlags.contains([.command, .shift]), !e.modifierFlags.contains(.control),
+           e.charactersIgnoringModifiers?.lowercased() == "f" {
+            WindowManager.shared.toggle()
+            return true
+        }
         if e.modifierFlags.contains(.command) { return false }
         if showSettings || fixMovie != nil || editTitleMovie != nil || alert != nil { return false }
         // Si el cursor está en un campo de texto (buscador, ajustes…), las teclas son para él.
         // Excepción: fuera de la pantalla principal el buscador no se ve, así que se suelta el cursor.
-        // Tabulador (o ⇧Tab) con el cursor en el buscador: sale de él.
+        let hasQuery = !searchText.trimmingCharacters(in: .whitespaces).isEmpty
+        // Tabulador (o ⇧Tab) con el cursor en el buscador: sale de él (a los resultados o géneros).
         if e.keyCode == 48, NSApp.keyWindow?.firstResponder is NSText, screen == .genres {
             releaseTextFocus()
             return true
@@ -396,8 +524,14 @@ final class AppModel: ObservableObject {
             let navigationKeys: Set<UInt16> = [123, 124, 125, 126, 36, 76, 53]   // flechas, Enter, Esc
             if screen == .carousel || screen == .detail {
                 releaseTextFocus()
-            } else if screen == .genres && searchText.trimmingCharacters(in: .whitespaces).isEmpty
-                        && navigationKeys.contains(e.keyCode) {
+            } else if screen == .genres && hasQuery {
+                // Escribiendo en el buscador: Enter abre la peli seleccionada; ↓ baja a los resultados.
+                switch e.keyCode {
+                case 36, 76: Task { @MainActor in self.openSelectedSearchResult() }; return true
+                case 125: releaseTextFocus(); return true
+                default: return false                       // el resto de teclas, para escribir
+                }
+            } else if screen == .genres && navigationKeys.contains(e.keyCode) {
                 // macOS pone solo el cursor en el buscador al abrir/volver a la ventana; si está
                 // vacío, las flechas y Enter son para los géneros (antes «había que darle dos veces»).
                 releaseTextFocus()
@@ -405,12 +539,27 @@ final class AppModel: ObservableObject {
                 return false
             }
         }
+        // Tab en la pantalla principal (sin el cursor en el buscador): ir al buscador.
+        if e.keyCode == 48, screen == .genres {
+            focusSearch()
+            return true
+        }
         if screen == .welcome { return false }
         KeyLog.write("key=\(e.keyCode) repeat=\(e.isARepeat) screen=\(screen) genre=\(genreIndex) idx=\(carouselIndex)")
+
+        // Reproductor integrado: sus propias teclas.
+        if screen == .player { return handlePlayerKey(e) }
 
         // Enter / Esc / espacio: ignorar si se mantienen pulsados o si llegan justo tras cambiar de pantalla.
         if [36, 76, 53, 49, 51].contains(e.keyCode) {
             if e.isARepeat || Date().timeIntervalSince(lastScreenChange) < 0.35 { return true }
+        }
+
+        // Esc en los géneros, sin nada escrito en el buscador y a pantalla completa: salir de ella.
+        if e.keyCode == 53, screen == .genres, WindowManager.shared.isFullScreen,
+           searchText.trimmingCharacters(in: .whitespaces).isEmpty {
+            WindowManager.shared.exit()
+            return true
         }
 
         switch e.keyCode {
@@ -418,9 +567,9 @@ final class AppModel: ObservableObject {
         case 124: move(1, vertical: false); return true           // →
         case 125: move(1, vertical: true); return true            // ↓
         case 126: move(-1, vertical: true); return true           // ↑
-        case 36, 76: activate(); return true                      // Enter
-        case 49: if screen != .genres { activate(); return true } // espacio
-        case 53, 51: goBack(); return true                        // Esc o ⌫ (borrar): volver atrás
+        case 36, 76: Task { @MainActor in self.activate() }; return true      // Enter (tras procesar la tecla)
+        case 49: if screen != .genres { Task { @MainActor in self.activate() }; return true } // espacio
+        case 53, 51: Task { @MainActor in self.goBack() }; return true        // Esc o ⌫: volver atrás
         default: break
         }
 
@@ -437,9 +586,36 @@ final class AppModel: ObservableObject {
         return false
     }
 
+    /// Teclas del reproductor integrado.
+    private func handlePlayerKey(_ e: NSEvent) -> Bool {
+        embedded.pokeControls()
+        switch e.keyCode {
+        case 49, 36, 76:                                            // espacio / Enter: pausa
+            if !e.isARepeat { embedded.togglePause() }
+        case 123: embedded.jump(seconds: -10)                       // ←
+        case 124: embedded.jump(seconds: 10)                        // →
+        case 125: embedded.jump(seconds: -60)                       // ↓
+        case 126: embedded.jump(seconds: 60)                        // ↑
+        case 53, 51:                                                // Esc / ⌫: volver a la ficha
+            if !e.isARepeat && Date().timeIntervalSince(lastScreenChange) > 0.35 { stopEmbedded() }
+        default:
+            switch e.charactersIgnoringModifiers?.lowercased().first {
+            case "a": embedded.cycleAudio()
+            case "s": embedded.cycleSubtitle()
+            default: return false
+            }
+        }
+        return true
+    }
+
     private func move(_ delta: Int, vertical: Bool) {
         switch screen {
         case .genres:
+            // Con una búsqueda en marcha, las flechas recorren los resultados.
+            if !searchText.trimmingCharacters(in: .whitespaces).isEmpty {
+                moveSearchSelection(delta, vertical: vertical)
+                return
+            }
             let count = genreEntries.count
             guard count > 0 else { return }
             let step = vertical ? delta * genreColumns : delta
@@ -447,7 +623,7 @@ final class AppModel: ObservableObject {
             withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { genreIndex = next }
         case .carousel, .detail:
             if !vertical { selectCarousel(carouselIndex + delta) }
-        case .welcome:
+        case .welcome, .player:
             break
         }
     }
@@ -455,14 +631,14 @@ final class AppModel: ObservableObject {
     private func activate() {
         switch screen {
         case .genres:
-            if !searchText.trimmingCharacters(in: .whitespaces).isEmpty { openSearchResults(); return }
+            if !searchText.trimmingCharacters(in: .whitespaces).isEmpty { openSelectedSearchResult(); return }
             let entries = genreEntries
             if entries.indices.contains(genreIndex) { openGenre(entries[genreIndex]) }
         case .carousel:
             openDetail()
         case .detail:
             if let m = currentMovie { play(m) }
-        case .welcome:
+        case .welcome, .player:
             break
         }
     }
@@ -476,7 +652,8 @@ final class AppModel: ObservableObject {
 
     // MARK: - Reproducción
 
-    func play(_ movie: Movie) {
+    /// `fromStart`: en el reproductor integrado, empezar desde el principio aunque hubiera posición guardada.
+    func play(_ movie: Movie, fromStart: Bool = false) {
         guard let root = db?.rootPath else { return }
         let url = URL(fileURLWithPath: root).appendingPathComponent(movie.relativePath)
         guard FileManager.default.fileExists(atPath: url.path) else {
@@ -485,6 +662,11 @@ final class AppModel: ObservableObject {
                 message: "No se puede acceder a «\(movie.fileName)». Comprueba que el NAS está encendido y conectado.",
                 offersConnect: db?.remountURL != nil
             )
+            return
+        }
+        // Reproductor integrado (los DVD siguen yendo a VLC, que maneja sus menús).
+        if PlaybackSettings.useEmbedded && !movie.isDVD {
+            playEmbedded(movie, url: url, fromStart: fromStart)
             return
         }
         Player.play(url, isDVD: movie.isDVD, extraArgs: playbackArgs(for: movie),
@@ -497,6 +679,65 @@ final class AppModel: ObservableObject {
                         self?.returnedFromPlayer()
                     })
         playbackPending = true
+    }
+
+    // MARK: - Reproductor integrado
+
+    private func playEmbedded(_ movie: Movie, url: URL, fromStart: Bool) {
+        // Pistas: las elegidas en la ficha o, si no se han leído, las preferidas.
+        var audio = selectedAudio, subtitle = selectedSubtitle
+        if tracksMovieID != movie.id {
+            let t = MKVReader.tracks(at: url)
+            audio = t.flatMap(PlaybackSettings.defaultAudio)
+            subtitle = t.flatMap(PlaybackSettings.defaultSubtitle)
+        }
+        // Pantalla completa propia durante la peli (se quita al volver si la pusimos nosotros).
+        if !WindowManager.shared.isFullScreen {
+            WindowManager.shared.enter()
+            enteredFullScreenForPlayback = true
+        }
+        playingMovieID = movie.id
+        embedded.onFinished = { [weak self] failed in
+            guard let self else { return }
+            self.stopEmbedded(finished: true)
+            if failed {
+                self.alert = AppAlert(title: "No se pudo reproducir",
+                                      message: "El reproductor integrado no ha podido abrir «\(movie.fileName)». Puedes probar con VLC en Ajustes → Reproducción.")
+            }
+        }
+        withAnimation(.easeInOut(duration: 0.3)) { screen = .player }
+        embedded.play(url: url, audioTrack: audio, subtitleTrack: subtitle,
+                      startAt: fromStart ? nil : movie.resumeSeconds)
+    }
+
+    /// Sale del reproductor integrado: guarda por dónde ibas y vuelve a la ficha.
+    func stopEmbedded(finished: Bool = false) {
+        guard screen == .player else { return }
+        let seconds = embedded.currentSeconds, length = embedded.lengthSeconds
+        embedded.stop()
+        saveResume(seconds: finished ? nil : seconds, length: length)
+        if enteredFullScreenForPlayback {
+            WindowManager.shared.exit()
+            enteredFullScreenForPlayback = false
+        }
+        withAnimation(.easeInOut(duration: 0.3)) { screen = .detail }
+    }
+
+    /// Guarda el minuto por el que ibas si la peli está a medias: más de 1 minuto visto y sin
+    /// llegar al final (95 %). Si no, la borra (vista entera o apenas empezada).
+    private func saveResume(seconds: Double?, length: Double?) {
+        guard let id = playingMovieID, let i = db?.movies.firstIndex(where: { $0.id == id }) else { return }
+        var value: Double? = nil
+        if let s = seconds, s > 60 {
+            if let length, s > length * 0.95 { value = nil } else { value = s }
+        }
+        db?.movies[i].resumeSeconds = value
+        save()
+    }
+
+    /// Se llama al cerrar la app: si había una peli en marcha, se guarda por dónde iba.
+    func saveResumeOnQuit() {
+        if screen == .player { saveResume(seconds: embedded.currentSeconds, length: embedded.lengthSeconds) }
     }
 
     /// Se llama al volver de VLC, tanto si se cerró como si se volvió a ClaudeFilms con ⌘Tab o un clic.
