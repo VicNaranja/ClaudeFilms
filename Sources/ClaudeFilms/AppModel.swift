@@ -1,0 +1,595 @@
+import SwiftUI
+import AppKit
+
+@MainActor
+final class AppModel: ObservableObject {
+    // Biblioteca
+    @Published var db: LibraryDatabase? {
+        didSet { CoverSettings.updateShared(db?.movies ?? []) }
+    }
+    @Published var busy = false
+    @Published var statusText: String?
+    @Published var progress: Double?
+    @Published var hasKey = KeyStore.exists()
+
+    // Navegación
+    @Published var screen: Screen = .welcome {
+        didSet {
+            if oldValue != screen {
+                lastScreenChange = Date()
+                Self.wakeRunLoop()
+            }
+        }
+    }
+
+    /// Fuerza que la pantalla se redibuje ya. Sin esto, a veces el cambio (p. ej. entrar en un
+    /// género) no se veía hasta el siguiente evento: «hay que darle dos veces».
+    static func wakeRunLoop() {
+        DispatchQueue.main.async {
+            if let e = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [],
+                                          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0,
+                                          context: nil, subtype: 0, data1: 0, data2: 0) {
+                NSApp.postEvent(e, atStart: false)
+            }
+            if let view = NSApp.windows.first(where: { $0.canBecomeMain })?.contentView {
+                view.needsLayout = true
+                view.needsDisplay = true
+            }
+        }
+    }
+    private var lastScreenChange = Date.distantPast
+    @Published var genreIndex = 0
+    @Published var filter: GenreFilter = .all
+    @Published var genreSource: GenreSource = GenreSource(rawValue: UserDefaults.standard.string(forKey: "genreSource") ?? "") ?? .tmdb {
+        didSet {
+            UserDefaults.standard.set(genreSource.rawValue, forKey: "genreSource")
+            genreIndex = 0
+            filter = .all
+        }
+    }
+    @Published var carouselIndex = 0
+    var genreColumns = 4
+    @Published var searchText = ""
+    @Published var searchFocusRequest = 0
+    /// Pantalla a la que vuelve la ficha: el carrusel, o la búsqueda si se entró desde sus resultados.
+    @Published var detailOrigin: Screen = .carousel
+    /// Se incrementa al volver de VLC para reconstruir la pantalla y evitar imágenes congeladas.
+    @Published var uiRefresh = 0
+    /// Pantalla completa propia (sin cambiar de escritorio).
+    @Published var isFullScreen = false
+
+    func attachWindow(_ w: NSWindow) {
+        WindowManager.shared.onChange = { [weak self] value in self?.isFullScreen = value }
+        WindowManager.shared.attach(w)
+    }
+
+    func toggleFullScreen() { WindowManager.shared.toggle() }
+
+    // Audio y subtítulos de la peli abierta en la ficha
+    @Published var tracks: MovieTracks?
+    @Published var selectedAudio: Int?
+    @Published var selectedSubtitle: Int?          // nil = sin subtítulos
+    var tracksMovieID: String?
+    @Published var audioPref: AudioPref = PlaybackSettings.audio {
+        didSet { PlaybackSettings.audio = audioPref; UserDefaults.standard.set(audioPref.rawValue, forKey: "audioPref") }
+    }
+    @Published var subtitlePref: SubtitlePref = PlaybackSettings.subtitles {
+        didSet { PlaybackSettings.subtitles = subtitlePref; UserDefaults.standard.set(subtitlePref.rawValue, forKey: "subtitlePref") }
+    }
+
+    // Títulos
+    @Published var titleSource: TitleSource = TitleSettings.source {
+        didSet {
+            TitleSettings.source = titleSource
+            UserDefaults.standard.set(titleSource.rawValue, forKey: "titleSource")
+        }
+    }
+
+    // Carátulas
+    @Published var coverSource: CoverSource = CoverSettings.source {
+        didSet {
+            CoverSettings.source = coverSource
+            UserDefaults.standard.set(coverSource.rawValue, forKey: "coverSource")
+        }
+    }
+    @Published var tmdbCoversForSagas: Bool = CoverSettings.tmdbForSagas {
+        didSet {
+            CoverSettings.tmdbForSagas = tmdbCoversForSagas
+            UserDefaults.standard.set(tmdbCoversForSagas, forKey: "tmdbCoversForSagas")
+        }
+    }
+
+    // Ventanas
+    @Published var showSettings = false
+    @Published var fixMovie: Movie?
+    @Published var editTitleMovie: Movie?
+    @Published var alert: AppAlert?
+    @Published var reviewQueue: [String] = []     // pelis pendientes en el modo «Revisar pendientes»
+    var reviewTotal = 0
+    var isReviewing: Bool { !reviewQueue.isEmpty }
+
+    private var keyMonitor: Any?
+    private var scrollMonitor: Any?
+    private var mouseMonitor: Any?
+    private var activationObserver: Any?
+    private var playbackPending = false
+    private var scrollAccumulator: CGFloat = 0
+    private var lastScrollStep = Date.distantPast
+
+    init() {
+        load()
+        CoverSettings.updateShared(db?.movies ?? [])
+        screen = db == nil ? .welcome : .genres
+        installKeyMonitor()
+        watchAppActivation()
+    }
+
+    // MARK: - Persistencia (XML)
+
+    func load() {
+        guard let data = try? Data(contentsOf: AppPaths.database) else { return }
+        db = try? PropertyListDecoder().decode(LibraryDatabase.self, from: data)
+    }
+
+    func save() {
+        guard let db else { return }
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .xml
+        if let data = try? encoder.encode(db) {
+            try? data.write(to: AppPaths.database, options: .atomic)
+        }
+    }
+
+    // MARK: - Consultas
+
+    var allMovies: [Movie] { db?.movies ?? [] }
+
+    func movies(for filter: GenreFilter) -> [Movie] {
+        let list: [Movie]
+        switch filter {
+        case .all: list = allMovies
+        case .unidentified: list = allMovies.filter { $0.info == nil }
+        case .genre(let g): list = allMovies.filter { $0.info?.genres.contains(g) == true }
+        case .folder(let f): list = allMovies.filter { folderName($0) == f }
+        case .search(let q): list = searchResults(q)
+        }
+        return list.sorted { $0.displayTitle.localizedStandardCompare($1.displayTitle) == .orderedAscending }
+    }
+
+    var carouselMovies: [Movie] { movies(for: filter) }
+
+    var currentMovie: Movie? {
+        let list = carouselMovies
+        guard !list.isEmpty else { return nil }
+        return list[min(max(carouselIndex, 0), list.count - 1)]
+    }
+
+    /// Nombre bonito de la carpeta de género de una película ("Otras" si está suelta en la raíz).
+    func folderName(_ m: Movie) -> String {
+        let f = TitleParser.folderGenre(relativePath: m.relativePath)
+        return f.isEmpty ? "Otras" : f
+    }
+
+    var genreEntries: [GenreEntry] {
+        let movies = allMovies
+        var entries = [GenreEntry(filter: .all, name: "Todas", count: movies.count, samples: samples(movies))]
+
+        switch genreSource {
+        case .folders:
+            let byFolder = Dictionary(grouping: movies, by: folderName)
+            for (f, list) in byFolder.sorted(by: { $0.key.localizedStandardCompare($1.key) == .orderedAscending }) {
+                entries.append(GenreEntry(filter: .folder(f), name: f, count: list.count, samples: samples(list)))
+            }
+        case .tmdb:
+            var byGenre: [String: [Movie]] = [:]
+            for m in movies {
+                for g in m.info?.genres ?? [] { byGenre[g, default: []].append(m) }
+            }
+            for (g, list) in byGenre.sorted(by: { $0.key.localizedStandardCompare($1.key) == .orderedAscending }) {
+                entries.append(GenreEntry(filter: .genre(g), name: g, count: list.count, samples: samples(list)))
+            }
+            let unidentified = movies.filter { $0.info == nil }
+            if !unidentified.isEmpty {
+                entries.append(GenreEntry(filter: .unidentified, name: "Sin identificar", count: unidentified.count, samples: samples(unidentified)))
+            }
+        }
+        return entries
+    }
+
+    private func samples(_ list: [Movie]) -> [Movie] {
+        Array(list.filter { $0.posterPath != nil }
+            .sorted { ($0.info?.rating ?? 0) > ($1.info?.rating ?? 0) }
+            .prefix(3))
+    }
+
+    func title(for filter: GenreFilter) -> String {
+        switch filter {
+        case .all: return "Todas las películas"
+        case .unidentified: return "Sin identificar"
+        case .genre(let g): return g
+        case .folder(let f): return f
+        case .search(let q): return "Búsqueda: «\(q)»"
+        }
+    }
+
+    // MARK: - Búsqueda
+
+    /// Pelis que contienen TODAS las palabras buscadas (sin tildes ni mayúsculas) en su título
+    /// (el tuyo, el de TMDB o el original), carpeta, año, director o reparto.
+    func searchResults(_ query: String) -> [Movie] {
+        let words = Self.fold(query).split(separator: " ").map(String.init)
+        guard !words.isEmpty else { return [] }
+        let matches = allMovies.filter { m in
+            let haystack = Self.fold(Self.searchableText(m))
+            return words.allSatisfy { haystack.contains($0) }
+        }
+        return matches.sorted { $0.displayTitle.localizedStandardCompare($1.displayTitle) == .orderedAscending }
+    }
+
+    private static func searchableText(_ m: Movie) -> String {
+        var parts: [String] = [m.displayTitle, m.guessedTitle]
+        if let info = m.info {
+            parts.append(info.title)
+            parts.append(info.originalTitle)
+            if let d = info.director { parts.append(d) }
+            parts.append(info.cast.joined(separator: " "))
+        }
+        if let folder = m.relativePath.split(separator: "/").dropLast().last { parts.append(String(folder)) }
+        if let y = m.displayYear { parts.append(String(y)) }
+        if let e = m.edition { parts.append(e) }
+        return parts.joined(separator: " ")
+    }
+
+    static func fold(_ s: String) -> String {
+        s.precomposedStringWithCanonicalMapping
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "es"))
+            .replacingOccurrences(of: #"[^\p{L}\p{N} ]"#, with: " ", options: .regularExpression)
+    }
+
+    /// Quita el cursor del buscador (si no, Esc / ⌫ / flechas se quedarían en él tras salir de la pantalla).
+    func releaseTextFocus() {
+        if NSApp.keyWindow?.firstResponder is NSText {
+            NSApp.keyWindow?.makeFirstResponder(nil)
+        }
+    }
+
+    /// Enter en el buscador: abre los resultados en el carrusel.
+    func openSearchResults() {
+        let q = searchText.trimmingCharacters(in: .whitespaces)
+        guard !q.isEmpty, !searchResults(q).isEmpty else { return }
+        releaseTextFocus()
+        filter = .search(q)
+        carouselIndex = 0
+        withAnimation(.easeInOut(duration: 0.35)) { screen = .carousel }
+    }
+
+    /// Clic en un resultado: abre su ficha (con «anterior / siguiente» dentro de los resultados).
+    func openSearchResult(_ movie: Movie) {
+        releaseTextFocus()
+        let q = searchText.trimmingCharacters(in: .whitespaces)
+        filter = .search(q)
+        carouselIndex = searchResults(q).firstIndex(where: { $0.id == movie.id }) ?? 0
+        detailOrigin = .genres          // al volver, a los resultados de la búsqueda
+        withAnimation(.easeInOut(duration: 0.3)) { screen = .detail }
+    }
+
+    /// ⌘F: va a la pantalla principal y pone el cursor en el buscador.
+    func focusSearch() {
+        if screen == .carousel || screen == .detail {
+            withAnimation(.easeInOut(duration: 0.3)) { screen = .genres }
+        }
+        searchFocusRequest += 1
+    }
+
+    // MARK: - Navegación
+
+    func openGenre(_ entry: GenreEntry) {
+        releaseTextFocus()
+        filter = entry.filter
+        carouselIndex = 0
+        withAnimation(.easeInOut(duration: 0.35)) { screen = .carousel }
+    }
+
+    func openDetail(at index: Int? = nil) {
+        if let index { carouselIndex = index }
+        guard currentMovie != nil else { return }
+        detailOrigin = .carousel
+        withAnimation(.easeInOut(duration: 0.3)) { screen = .detail }
+    }
+
+    func goBack() {
+        withAnimation(.easeInOut(duration: 0.3)) {
+            switch screen {
+            case .detail: screen = detailOrigin
+            case .carousel: screen = .genres
+            case .genres: searchText = ""          // Esc en la pantalla principal borra la búsqueda
+            default: break
+            }
+        }
+    }
+
+    func selectCarousel(_ index: Int) {
+        let count = carouselMovies.count
+        guard count > 0 else { return }
+        let clamped = min(max(index, 0), count - 1)
+        guard clamped != carouselIndex else { return }
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) { carouselIndex = clamped }
+    }
+
+    private func installKeyMonitor() {
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            let handled = MainActor.assumeIsolated { self.handleKey(event) }
+            if handled { Self.wakeRunLoop() }
+            return handled ? nil : event
+        }
+        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            guard let self else { return event }
+            let handled = MainActor.assumeIsolated { self.handleScroll(event) }
+            return handled ? nil : event
+        }
+        // Doble clic en la barra de título → pantalla completa propia (en vez del «zoom» de macOS).
+        mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { event in
+            let handled = MainActor.assumeIsolated { () -> Bool in
+                if WindowManager.shared.handleDoubleClick(event) { return true }
+                Self.releaseTextFocusIfClickedOutside(event)
+                return false                       // el clic sigue su camino (p. ej. abrir el género)
+            }
+            return handled ? nil : event
+        }
+    }
+
+    /// Un clic fuera del campo de texto que tiene el cursor (el buscador) hace que lo suelte.
+    private static func releaseTextFocusIfClickedOutside(_ e: NSEvent) {
+        guard let w = e.window, let editor = w.firstResponder as? NSTextView, editor.isFieldEditor,
+              let field = editor.delegate as? NSView else { return }
+        let frame = field.convert(field.bounds, to: nil).insetBy(dx: -6, dy: -6)
+        if !frame.contains(e.locationInWindow) { w.makeFirstResponder(nil) }
+    }
+
+    /// Deslizar con dos dedos (trackpad) o la rueda del ratón mueve el carrusel.
+    /// En la ficha, solo el deslizamiento horizontal (el vertical sigue moviendo la sinopsis).
+    private func handleScroll(_ e: NSEvent) -> Bool {
+        guard screen == .carousel || screen == .detail else { return false }
+        if showSettings || fixMovie != nil || editTitleMovie != nil || alert != nil { return false }
+
+        let dx = e.scrollingDeltaX, dy = e.scrollingDeltaY
+        let horizontal = abs(dx) >= abs(dy)
+        if screen == .detail && !horizontal { return false }
+
+        // Un gesto nuevo empieza desde cero.
+        if e.phase == .began || e.phase == .mayBegin { scrollAccumulator = 0 }
+
+        let precise = e.hasPreciseScrollingDeltas            // trackpad / Magic Mouse
+        var delta = horizontal ? dx : dy
+        if !precise { delta *= 12 }                            // rueda clásica: cada clic, un paso
+        let threshold: CGFloat = precise ? 55 : 10
+
+        scrollAccumulator += delta
+        // Límite para que un golpe muy fuerte no salte decenas de carátulas de golpe.
+        scrollAccumulator = max(-threshold * 2, min(threshold * 2, scrollAccumulator))
+
+        if abs(scrollAccumulator) >= threshold, Date().timeIntervalSince(lastScrollStep) > 0.07 {
+            // Dedos hacia la izquierda (contenido hacia la izquierda) → siguiente carátula.
+            let step = scrollAccumulator < 0 ? 1 : -1
+            selectCarousel(carouselIndex + step)
+            scrollAccumulator += step > 0 ? threshold : -threshold
+            lastScrollStep = Date()
+        }
+        if e.momentumPhase == .ended || (e.phase == .ended && e.momentumPhase == []) {
+            scrollAccumulator = 0
+        }
+        return true
+    }
+
+    private func handleKey(_ e: NSEvent) -> Bool {
+        if e.modifierFlags.contains(.command) { return false }
+        if showSettings || fixMovie != nil || editTitleMovie != nil || alert != nil { return false }
+        // Si el cursor está en un campo de texto (buscador, ajustes…), las teclas son para él.
+        // Excepción: fuera de la pantalla principal el buscador no se ve, así que se suelta el cursor.
+        // Tabulador (o ⇧Tab) con el cursor en el buscador: sale de él.
+        if e.keyCode == 48, NSApp.keyWindow?.firstResponder is NSText, screen == .genres {
+            releaseTextFocus()
+            return true
+        }
+        if NSApp.keyWindow?.firstResponder is NSText {
+            let navigationKeys: Set<UInt16> = [123, 124, 125, 126, 36, 76, 53]   // flechas, Enter, Esc
+            if screen == .carousel || screen == .detail {
+                releaseTextFocus()
+            } else if screen == .genres && searchText.trimmingCharacters(in: .whitespaces).isEmpty
+                        && navigationKeys.contains(e.keyCode) {
+                // macOS pone solo el cursor en el buscador al abrir/volver a la ventana; si está
+                // vacío, las flechas y Enter son para los géneros (antes «había que darle dos veces»).
+                releaseTextFocus()
+            } else {
+                return false
+            }
+        }
+        if screen == .welcome { return false }
+        KeyLog.write("key=\(e.keyCode) repeat=\(e.isARepeat) screen=\(screen) genre=\(genreIndex) idx=\(carouselIndex)")
+
+        // Enter / Esc / espacio: ignorar si se mantienen pulsados o si llegan justo tras cambiar de pantalla.
+        if [36, 76, 53, 49, 51].contains(e.keyCode) {
+            if e.isARepeat || Date().timeIntervalSince(lastScreenChange) < 0.35 { return true }
+        }
+
+        switch e.keyCode {
+        case 123: move(-1, vertical: false); return true          // ←
+        case 124: move(1, vertical: false); return true           // →
+        case 125: move(1, vertical: true); return true            // ↓
+        case 126: move(-1, vertical: true); return true           // ↑
+        case 36, 76: activate(); return true                      // Enter
+        case 49: if screen != .genres { activate(); return true } // espacio
+        case 53, 51: goBack(); return true                        // Esc o ⌫ (borrar): volver atrás
+        default: break
+        }
+
+        if screen == .carousel, let ch = e.charactersIgnoringModifiers?.lowercased().first, ch.isLetter || ch.isNumber {
+            jump(to: ch)
+            return true
+        }
+        // En la ficha: A cambia el audio, S los subtítulos.
+        if screen == .detail, let ch = e.charactersIgnoringModifiers?.lowercased().first {
+            if ch == "a" { cycleAudio(); return true }
+            if ch == "s" { cycleSubtitle(); return true }
+            if ch == "c", let m = currentMovie { toggleCover(m); return true }
+        }
+        return false
+    }
+
+    private func move(_ delta: Int, vertical: Bool) {
+        switch screen {
+        case .genres:
+            let count = genreEntries.count
+            guard count > 0 else { return }
+            let step = vertical ? delta * genreColumns : delta
+            let next = min(max(genreIndex + step, 0), count - 1)
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { genreIndex = next }
+        case .carousel, .detail:
+            if !vertical { selectCarousel(carouselIndex + delta) }
+        case .welcome:
+            break
+        }
+    }
+
+    private func activate() {
+        switch screen {
+        case .genres:
+            if !searchText.trimmingCharacters(in: .whitespaces).isEmpty { openSearchResults(); return }
+            let entries = genreEntries
+            if entries.indices.contains(genreIndex) { openGenre(entries[genreIndex]) }
+        case .carousel:
+            openDetail()
+        case .detail:
+            if let m = currentMovie { play(m) }
+        case .welcome:
+            break
+        }
+    }
+
+    private func jump(to ch: Character) {
+        let list = carouselMovies
+        if let i = list.firstIndex(where: { $0.displayTitle.lowercased().folding(options: .diacriticInsensitive, locale: nil).first == ch }) {
+            selectCarousel(i)
+        }
+    }
+
+    // MARK: - Reproducción
+
+    func play(_ movie: Movie) {
+        guard let root = db?.rootPath else { return }
+        let url = URL(fileURLWithPath: root).appendingPathComponent(movie.relativePath)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            alert = AppAlert(
+                title: "No encuentro la película",
+                message: "No se puede acceder a «\(movie.fileName)». Comprueba que el NAS está encendido y conectado.",
+                offersConnect: db?.remountURL != nil
+            )
+            return
+        }
+        Player.play(url, isDVD: movie.isDVD, extraArgs: playbackArgs(for: movie),
+                    onError: { [weak self] message in
+                        self?.alert = AppAlert(title: "No se pudo reproducir", message: message)
+                    },
+                    onFinished: { [weak self] in
+                        // Al volver de VLC la ventana puede quedarse con una imagen antigua (la
+                        // transición se quedó a medias mientras estaba oculta): se redibuja entera.
+                        self?.returnedFromPlayer()
+                    })
+        playbackPending = true
+    }
+
+    /// Se llama al volver de VLC, tanto si se cerró como si se volvió a ClaudeFilms con ⌘Tab o un clic.
+    func returnedFromPlayer() {
+        guard playbackPending else { return }
+        playbackPending = false
+        KeyLog.write("[VLC] ClaudeFilms se redibuja al volver (pantalla=\(screen))")
+        uiRefresh += 1
+        // Si estaba a pantalla completa antes de reproducir, vuelve a estarlo (tras asentarse el escritorio).
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            Player.restoreFullScreenIfNeeded()
+        }
+    }
+
+    private func watchAppActivation() {
+        activationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            // Se espera un instante a que macOS termine de cambiar de espacio.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                MainActor.assumeIsolated {
+                    WindowManager.shared.refitIfNeeded()
+                    self.returnedFromPlayer()
+                }
+            }
+        }
+    }
+
+    // MARK: - Audio y subtítulos
+
+    /// Lee las pistas del archivo (solo la cabecera) y preselecciona según las preferencias.
+    func loadTracks(for movie: Movie) async {
+        guard let root = db?.rootPath else { return }
+        let url = URL(fileURLWithPath: root).appendingPathComponent(movie.relativePath)
+        let tracks = await Task.detached(priority: .userInitiated) { MKVReader.tracks(at: url) }.value
+        guard currentMovie?.id == movie.id else { return }    // el usuario ya se ha movido a otra peli
+        tracksMovieID = movie.id
+        self.tracks = tracks
+        selectedAudio = tracks.flatMap(PlaybackSettings.defaultAudio)
+        selectedSubtitle = tracks.flatMap(PlaybackSettings.defaultSubtitle)
+    }
+
+    func cycleAudio() {
+        guard let list = tracks?.audio, !list.isEmpty else { return }
+        selectedAudio = ((selectedAudio ?? -1) + 1) % list.count
+    }
+
+    /// Recorre: sin subtítulos → pista 0 → pista 1 → … → sin subtítulos.
+    func cycleSubtitle() {
+        guard let list = tracks?.subtitles, !list.isEmpty else { return }
+        if let s = selectedSubtitle { selectedSubtitle = s + 1 < list.count ? s + 1 : nil } else { selectedSubtitle = 0 }
+    }
+
+    /// Opciones de VLC para la pista de audio y los subtítulos elegidos.
+    private func playbackArgs(for movie: Movie) -> [String] {
+        if tracksMovieID == movie.id, let tracks {
+            var args: [String] = []
+            if let a = selectedAudio, !tracks.audio.isEmpty { args.append("--audio-track=\(a)") }
+            if let s = selectedSubtitle { args.append("--sub-track=\(s)") } else { args.append("--no-spu") }
+            return args
+        }
+        // Archivos sin pistas legibles (AVI, MP4, DVD…): se indica el idioma preferido.
+        var args: [String] = []
+        switch PlaybackSettings.audio {
+        case .spa: args.append("--audio-language=spa,es")
+        case .eng: args.append("--audio-language=eng,en")
+        case .original: break
+        }
+        switch PlaybackSettings.subtitles {
+        case .none: args.append("--no-spu")
+        case .forced: break
+        case .spa: args.append("--sub-language=spa,es")
+        case .eng: args.append("--sub-language=eng,en")
+        }
+        return args
+    }
+
+    func connectNAS() {
+        if let s = db?.remountURL, let url = URL(string: s) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+}
+
+/// Registro de teclas para diagnóstico (solo si existe el archivo teclas.log en la carpeta de datos).
+enum KeyLog {
+    static let url = AppPaths.support.appendingPathComponent("teclas.log")
+    static func write(_ line: String) {
+        guard let h = try? FileHandle(forWritingTo: url) else { return }
+        defer { try? h.close() }
+        h.seekToEndOfFile()
+        let stamp = String(format: "%.3f", Date().timeIntervalSince1970)
+        h.write(Data("\(stamp) \(line)\n".utf8))
+    }
+}
