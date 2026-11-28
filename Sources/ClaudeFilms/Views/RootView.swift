@@ -10,15 +10,15 @@ struct RootView: View {
             Group {
                 switch model.screen {
                 case .welcome:
-                    WelcomeView().transition(.opacity)
+                    WelcomeView().onAppear { model.screenAppeared(.welcome) }.transition(.opacity)
                 case .genres:
-                    GenresView().transition(.opacity)
+                    GenresView().onAppear { model.screenAppeared(.genres) }.transition(.opacity)
                 case .carousel:
-                    CarouselView().transition(.opacity.combined(with: .scale(scale: 1.03)))
+                    CarouselView().onAppear { model.screenAppeared(.carousel) }.transition(.opacity.combined(with: .scale(scale: 1.03)))
                 case .detail:
-                    DetailView().transition(.opacity)
+                    DetailView().onAppear { model.screenAppeared(.detail) }.transition(.opacity)
                 case .player:
-                    PlayerScreen(player: model.embedded).transition(.opacity)
+                    PlayerScreen(player: model.embedded).onAppear { model.screenAppeared(.player) }.transition(.opacity)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

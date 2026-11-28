@@ -36,9 +36,73 @@ final class AppModel: ObservableObject {
     @Published var screen: Screen = .welcome {
         didSet {
             if oldValue != screen {
+                KeyLog.write("pantalla \(oldValue) -> \(screen) \(Self.windowState())")
                 lastScreenChange = Date()
                 Self.wakeRunLoop()
+                scheduleStaleCheck()
             }
+        }
+    }
+
+    // MARK: - Pantallas que no se pintan («hay que darle dos veces»)
+
+    /// Última pantalla que SwiftUI ha llegado a mostrar (la marca RootView al aparecer cada una).
+    private var shownScreen: Screen = .welcome
+    private var staleCheck: DispatchWorkItem?
+    private var remedyApplied: Int?
+
+    /// RootView avisa aquí cuando una pantalla aparece de verdad.
+    func screenAppeared(_ s: Screen) {
+        shownScreen = s
+        if let r = remedyApplied, s == screen {
+            KeyLog.write("[atasco] resuelto tras el remedio \(r)")
+            remedyApplied = nil
+        }
+        KeyLog.write("[vista] \(s) visible")
+    }
+
+    /// Tras cambiar de pantalla, comprueba que de verdad se ha pintado. A veces macOS deja el
+    /// cambio en espera hasta el siguiente evento (una tecla, mover el ratón): la app ya está en
+    /// la pantalla nueva pero se sigue viendo la anterior. Si pasa, se le da un empujón.
+    private func scheduleStaleCheck(step: Int = 1) {
+        if step == 1 { remedyApplied = nil }
+        staleCheck?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.shownScreen != self.screen else { return }
+                KeyLog.write("[atasco] \(self.screen) sin pintar a los \(step * 120) ms: remedio \(step)")
+                self.remedyApplied = step
+                Self.nudgeRedraw(step)
+                if step < 3 { self.scheduleStaleCheck(step: step + 1) }
+            }
+        }
+        staleCheck = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: item)
+    }
+
+    /// Empujones para que SwiftUI aplique los cambios pendientes, de más suave a más fuerte.
+    @MainActor static func nudgeRedraw(_ step: Int) {
+        guard let w = WindowManager.shared.window ?? NSApp.windows.first(where: { $0.canBecomeMain }) else { return }
+        switch step {
+        case 1:
+            // Lo que hace AppKit tras cada evento: actualizar las ventanas.
+            NSApp.setWindowsNeedUpdate(true)
+            NSApp.updateWindows()
+            w.contentView?.needsLayout = true
+            w.contentView?.layoutSubtreeIfNeeded()
+            w.displayIfNeeded()
+        case 2:
+            // Un movimiento de ratón «de mentira» en la ventana, donde ya está el puntero.
+            if let e = NSEvent.mouseEvent(with: .mouseMoved, location: w.mouseLocationOutsideOfEventStream,
+                                          modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                          windowNumber: w.windowNumber, context: nil, eventNumber: 0,
+                                          clickCount: 0, pressure: 0) {
+                NSApp.postEvent(e, atStart: false)
+            }
+        default:
+            // Preguntar por el contenido de la ventana (como hace la accesibilidad) obliga a SwiftUI
+            // a ponerse al día.
+            _ = w.contentView?.accessibilityChildren()
         }
     }
 
@@ -51,13 +115,16 @@ final class AppModel: ObservableObject {
                                           context: nil, subtype: 0, data1: 0, data2: 0) {
                 NSApp.postEvent(e, atStart: false)
             }
-            if let view = NSApp.windows.first(where: { $0.canBecomeMain })?.contentView {
-                view.needsLayout = true
-                view.needsDisplay = true
-            }
         }
     }
+
     private var lastScreenChange = Date.distantPast
+
+    /// Estado de la ventana para el registro de diagnóstico.
+    static func windowState() -> String {
+        guard let w = WindowManager.shared.window else { return "[sin ventana]" }
+        return "[ventana \(Int(w.frame.width))x\(Int(w.frame.height)) completa=\(WindowManager.shared.isFullScreen) visible=\(w.occlusionState.contains(.visible)) activa=\(NSApp.isActive) clave=\(w.isKeyWindow)]"
+    }
     @Published var genreIndex = 0
     @Published var filter: GenreFilter = .all
     @Published var genreSource: GenreSource = GenreSource(rawValue: UserDefaults.standard.string(forKey: "genreSource") ?? "") ?? .tmdb {
@@ -179,6 +246,7 @@ final class AppModel: ObservableObject {
         CoverSettings.updateShared(db?.movies ?? [])
         screen = db == nil ? .welcome : .genres
         installKeyMonitor()
+        MainThreadWatchdog.start()
         watchAppActivation()
         startSamplesRotation()
         // Al cerrar la app con una peli en marcha, se guarda por dónde iba.
@@ -504,6 +572,7 @@ final class AppModel: ObservableObject {
     }
 
     private func handleKey(_ e: NSEvent) -> Bool {
+        KeyLog.write("tecla \(e.keyCode) rep=\(e.isARepeat) pantalla=\(screen) foco=\(NSApp.keyWindow?.firstResponder.map { String(describing: type(of: $0)) } ?? "sin ventana activa") desdeCambio=\(String(format: "%.2f", Date().timeIntervalSince(lastScreenChange)))")
         // ⌘⇧F: atajo alternativo de pantalla completa (además de ⌃⌘F).
         if e.modifierFlags.contains([.command, .shift]), !e.modifierFlags.contains(.control),
            e.charactersIgnoringModifiers?.lowercased() == "f" {
@@ -684,13 +753,6 @@ final class AppModel: ObservableObject {
     // MARK: - Reproductor integrado
 
     private func playEmbedded(_ movie: Movie, url: URL, fromStart: Bool) {
-        // Pistas: las elegidas en la ficha o, si no se han leído, las preferidas.
-        var audio = selectedAudio, subtitle = selectedSubtitle
-        if tracksMovieID != movie.id {
-            let t = MKVReader.tracks(at: url)
-            audio = t.flatMap(PlaybackSettings.defaultAudio)
-            subtitle = t.flatMap(PlaybackSettings.defaultSubtitle)
-        }
         // Pantalla completa propia durante la peli (se quita al volver si la pusimos nosotros).
         if !WindowManager.shared.isFullScreen {
             WindowManager.shared.enter()
@@ -706,16 +768,33 @@ final class AppModel: ObservableObject {
             }
         }
         withAnimation(.easeInOut(duration: 0.3)) { screen = .player }
-        embedded.play(url: url, audioTrack: audio, subtitleTrack: subtitle,
-                      startAt: fromStart ? nil : movie.resumeSeconds)
+        let startAt = fromStart ? nil : movie.resumeSeconds
+        // Pistas: las elegidas en la ficha o, si aún no se han leído, las preferidas.
+        if tracksMovieID == movie.id {
+            embedded.play(url: url, audioTrack: selectedAudio, subtitleTrack: selectedSubtitle, startAt: startAt)
+            return
+        }
+        // Leerlas del NAS puede tardar segundos (si los discos están parados): se hace aparte,
+        // sin congelar la app, y la peli arranca en cuanto se sepan.
+        let request = UUID()
+        playRequest = request
+        Task {
+            let t = await Task.detached(priority: .userInitiated) { MKVReader.tracks(at: url) }.value
+            guard self.playRequest == request, self.screen == .player else { return }   // ya saliste
+            self.embedded.play(url: url, audioTrack: t.flatMap(PlaybackSettings.defaultAudio),
+                               subtitleTrack: t.flatMap(PlaybackSettings.defaultSubtitle), startAt: startAt)
+        }
     }
+    private var playRequest: UUID?
 
     /// Sale del reproductor integrado: guarda por dónde ibas y vuelve a la ficha.
     func stopEmbedded(finished: Bool = false) {
         guard screen == .player else { return }
+        playRequest = nil                     // si aún se estaban leyendo las pistas, ya no arranca
         let seconds = embedded.currentSeconds, length = embedded.lengthSeconds
         embedded.stop()
-        saveResume(seconds: finished ? nil : seconds, length: length)
+        // Si sales antes de que la peli llegue a arrancar, se respeta por dónde ibas.
+        if finished || seconds > 0 { saveResume(seconds: finished ? nil : seconds, length: length) }
         if enteredFullScreenForPlayback {
             WindowManager.shared.exit()
             enteredFullScreenForPlayback = false

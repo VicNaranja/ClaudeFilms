@@ -7,6 +7,7 @@ struct CarouselView: View {
         let movies = model.carouselMovies
         let index = min(max(model.carouselIndex, 0), max(movies.count - 1, 0))
         let current = movies.isEmpty ? nil : movies[index]
+        let _ = KeyLog.write("[body] carrusel idx=\(index)")
 
         GeometryReader { geo in
             // Carátulas lo más grandes posible: todo el alto libre (descontando barras y título),

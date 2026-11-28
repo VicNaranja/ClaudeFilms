@@ -10,7 +10,7 @@ final class ImageCache {
 
     func image(at path: String) -> NSImage? {
         if let img = cache.object(forKey: path as NSString) { return img }
-        guard let img = NSImage(contentsOfFile: path) else { return nil }
+        guard let img = timed("leer imagen \((path as NSString).lastPathComponent)", { NSImage(contentsOfFile: path) }) else { return nil }
         cache.setObject(img, forKey: path as NSString)
         return img
     }
@@ -34,7 +34,7 @@ final class ImageCache {
         let output = small.clampedToExtent()
             .applyingGaussianBlur(sigma: Double(sigma))
             .cropped(to: small.extent)
-        guard let result = ciContext.createCGImage(output, from: small.extent) else { return nil }
+        guard let result = timed("difuminar \((path as NSString).lastPathComponent)", { ciContext.createCGImage(output, from: small.extent) }) else { return nil }
         let img = NSImage(cgImage: result, size: NSSize(width: small.extent.width, height: small.extent.height))
         cache.setObject(img, forKey: key)
         return img

@@ -5,6 +5,7 @@ struct DetailView: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
+        let _ = KeyLog.write("[body] ficha")
         if let movie = model.currentMovie {
             GeometryReader { geo in
                 let posterW = min(geo.size.width * 0.24, geo.size.height * 0.42, 360)
