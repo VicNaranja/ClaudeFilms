@@ -433,6 +433,8 @@ final class AppModel: ObservableObject {
     static func fold(_ s: String) -> String {
         s.precomposedStringWithCanonicalMapping
             .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "es"))
+            // Puntos y apóstrofos entre letras, fuera sin dejar hueco: «D.A.R.Y.L.» → «daryl», «Ocean's» → «oceans».
+            .replacingOccurrences(of: #"(?<=\p{L})[.'’](?=\p{L})"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"[^\p{L}\p{N} ]"#, with: " ", options: .regularExpression)
     }
 
