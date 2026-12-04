@@ -35,7 +35,7 @@ SOURCES=()
 while IFS= read -r f; do SOURCES+=("$f"); done < <(find Sources -name '*.swift' | sort)
 swiftc "${FLAGS[@]}" "${SOURCES[@]}" -o "$BUILD/ClaudeFilms"
 
-echo "▸ Creando $APP…"
+echo "▸ Creando ${APP}…"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BUILD/ClaudeFilms" "$APP/Contents/MacOS/ClaudeFilms"
@@ -45,5 +45,14 @@ if [ -d Resources/Fondos ]; then cp -R Resources/Fondos "$APP/Contents/Resources
 mkdir -p "$APP/Contents/Frameworks"
 ditto "$VLCKIT" "$APP/Contents/Frameworks/VLCKit.framework"
 
-codesign --force --sign - "$APP" >/dev/null 2>&1 || echo "  (aviso: no se pudo firmar la app)"
+# Firma. Con la firma «ad hoc» (-) macOS olvida los permisos (Accesibilidad…) en cada compilación;
+# con un certificado propio y siempre el mismo, los conserva. Si existe el certificado
+# «ClaudeFilms Local» en el llavero se usa; si no, firma ad hoc como antes.
+IDENTITY="ClaudeFilms Local"
+if security find-certificate -c "$IDENTITY" >/dev/null 2>&1; then
+    codesign --force --sign "$IDENTITY" "$APP" >/dev/null 2>&1 || echo "  (aviso: no se pudo firmar con «$IDENTITY»)"
+else
+    echo "  (aviso: sin certificado «$IDENTITY»: firma ad hoc; macOS pedirá otra vez los permisos)"
+    codesign --force --sign - "$APP" >/dev/null 2>&1 || echo "  (aviso: no se pudo firmar la app)"
+fi
 echo "✓ Listo: $PWD/$APP"
