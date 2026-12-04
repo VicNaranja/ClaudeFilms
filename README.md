@@ -3,6 +3,8 @@
 Videoclub para Mac: recorre una carpeta de películas (por ejemplo, en el NAS), las muestra en un
 carrusel de carátulas y las reproduce en VLC.
 
+![ClaudeFilms: géneros, carrusel, búsqueda y ficha con audio y subtítulos](docs/demo.gif)
+
 ## Compilar
 
 ```bash
