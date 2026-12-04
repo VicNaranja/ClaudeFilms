@@ -70,39 +70,44 @@ final class AppModel: ObservableObject {
         let item = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.shownScreen != self.screen else { return }
-                KeyLog.write("[atasco] \(self.screen) sin pintar a los \(step * 120) ms: remedio \(step)")
+                KeyLog.write("[atasco] \(self.screen) sin pintar a los \(step * 80) ms: remedio \(step)")
                 self.remedyApplied = step
                 Self.nudgeRedraw(step)
                 if step < 3 { self.scheduleStaleCheck(step: step + 1) }
             }
         }
         staleCheck = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: item)
     }
 
-    /// Empujones para que SwiftUI aplique los cambios pendientes, de más suave a más fuerte.
+    /// Empujones para que SwiftUI aplique los cambios pendientes.
+    ///
+    /// Lo que desatasca la pantalla es que llegue un evento de teclado o ratón. Comprobado con la
+    /// app atascada: un «soltar mayúsculas» (sin que estuviera pulsada) la desatasca al instante.
+    /// Es un evento que no hace nada: no escribe, no mueve el ratón ni activa ningún atajo.
+    /// (Descartados: actualizar ventanas o maquetar a mano, y un movimiento de ratón interno.)
     @MainActor static func nudgeRedraw(_ step: Int) {
         guard let w = WindowManager.shared.window ?? NSApp.windows.first(where: { $0.canBecomeMain }) else { return }
         switch step {
         case 1:
-            // Lo que hace AppKit tras cada evento: actualizar las ventanas.
-            NSApp.setWindowsNeedUpdate(true)
-            NSApp.updateWindows()
-            w.contentView?.needsLayout = true
-            w.contentView?.layoutSubtreeIfNeeded()
-            w.displayIfNeeded()
-        case 2:
-            // Un movimiento de ratón «de mentira» en la ventana, donde ya está el puntero.
-            if let e = NSEvent.mouseEvent(with: .mouseMoved, location: w.mouseLocationOutsideOfEventStream,
-                                          modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                                          windowNumber: w.windowNumber, context: nil, eventNumber: 0,
-                                          clickCount: 0, pressure: 0) {
+            // Dentro de la propia app.
+            if let e = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: [],
+                                        timestamp: ProcessInfo.processInfo.systemUptime,
+                                        windowNumber: w.windowNumber, context: nil, characters: "",
+                                        charactersIgnoringModifiers: "", isARepeat: false, keyCode: 0x38) {
                 NSApp.postEvent(e, atStart: false)
             }
+        case 2:
+            // El mismo evento, pero enviado a través del sistema (como llega una tecla de verdad).
+            if let e = CGEvent(keyboardEventSource: nil, virtualKey: 0x38, keyDown: false) {
+                e.type = .flagsChanged
+                e.flags = []
+                e.postToPid(ProcessInfo.processInfo.processIdentifier)
+            }
         default:
-            // Preguntar por el contenido de la ventana (como hace la accesibilidad) obliga a SwiftUI
-            // a ponerse al día.
+            // Preguntar por el contenido de la ventana y pintarla entera a la fuerza.
             _ = w.contentView?.accessibilityChildren()
+            w.contentView?.display()
         }
     }
 
@@ -443,9 +448,12 @@ final class AppModel: ObservableObject {
         let q = searchText.trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty, !searchResults(q).isEmpty else { return }
         releaseTextFocus()
-        filter = .search(q)
-        carouselIndex = 0
-        withAnimation(.easeInOut(duration: 0.35)) { screen = .carousel }
+        // Todos los cambios juntos, en una sola transición (ver openGenre).
+        withAnimation(.easeInOut(duration: 0.35)) {
+            filter = .search(q)
+            carouselIndex = 0
+            screen = .carousel
+        }
     }
 
     /// Clic en un resultado: abre su ficha (con «anterior / siguiente» dentro de los resultados).
@@ -453,11 +461,14 @@ final class AppModel: ObservableObject {
         KeyLog.write("[tiempo] abrir ficha desde búsqueda: \(movie.displayTitle)")
         releaseTextFocus()
         let q = searchText.trimmingCharacters(in: .whitespaces)
-        filter = .search(q)
-        carouselIndex = searchResults(q).firstIndex(where: { $0.id == movie.id }) ?? 0
-        searchSelection = carouselIndex  // al volver, la seleccionada es la que abriste
-        detailOrigin = .genres          // al volver, a los resultados de la búsqueda
-        withAnimation(.easeInOut(duration: 0.3)) { screen = .detail }
+        let index = searchResults(q).firstIndex(where: { $0.id == movie.id }) ?? 0
+        withAnimation(.easeInOut(duration: 0.3)) {
+            filter = .search(q)
+            carouselIndex = index
+            searchSelection = index      // al volver, la seleccionada es la que abriste
+            detailOrigin = .genres       // al volver, a los resultados de la búsqueda
+            screen = .detail
+        }
     }
 
     /// ⌘F: va a la pantalla principal y pone el cursor en el buscador.
@@ -472,17 +483,25 @@ final class AppModel: ObservableObject {
 
     func openGenre(_ entry: GenreEntry) {
         releaseTextFocus()
-        filter = entry.filter
-        carouselIndex = 0
-        withAnimation(.easeInOut(duration: 0.35)) { screen = .carousel }
+        // Todos los cambios dentro de la misma transición. Antes el género y la posición se
+        // cambiaban fuera y la pantalla dentro de la animación: justo en esos cambios «hacia
+        // delante» macOS dejaba a veces la pantalla sin pintar hasta la siguiente tecla.
+        withAnimation(.easeInOut(duration: 0.35)) {
+            filter = entry.filter
+            carouselIndex = 0
+            screen = .carousel
+        }
     }
 
     func openDetail(at index: Int? = nil) {
         KeyLog.write("[tiempo] abrir ficha desde carrusel")
-        if let index { carouselIndex = index }
-        guard currentMovie != nil else { return }
-        detailOrigin = .carousel
-        withAnimation(.easeInOut(duration: 0.3)) { screen = .detail }
+        let target = index ?? carouselIndex
+        guard carouselMovies.indices.contains(target) else { return }
+        withAnimation(.easeInOut(duration: 0.3)) {
+            carouselIndex = target
+            detailOrigin = .carousel
+            screen = .detail
+        }
     }
 
     func goBack() {
